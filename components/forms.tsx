@@ -1,11 +1,19 @@
 "use client";
 
 import { useActionState, useEffect, useMemo, useRef, useState } from "react";
-import { addHistory, addMember, addOrder, chargeMemberDeposit, loadMemberDeposit, recordAdjustment } from "@/app/actions";
+import {
+  addHistory,
+  addMember,
+  addOrder,
+  chargeMemberDeposit,
+  loadMemberDeposit,
+  recordAdjustment,
+  reverseLedgerTransaction,
+} from "@/app/actions";
 import { ADJUSTMENT_TYPES } from "@/lib/ledger-labels";
 import { feeOf, nextStatuses, PAY_METHOD_LABEL, STATUS_LABEL } from "@/lib/order-rules";
 import type { ActionState, Member, Order, OrderStatus, PayMethod } from "@/lib/types";
-import { won } from "./format";
+import { nextMonth, won } from "./format";
 import { StatusBadge } from "./StatusBadge";
 
 const INITIAL: ActionState = { ok: false, message: null, seq: 0 };
@@ -241,10 +249,25 @@ export function DepositChargeForm({ memberId, onDone }: { memberId: number; onDo
  * 결산 정리 분개 (결산 정리 분개 모달). 종류가 차변·대변 계정을 정한다 (backend ADJUSTING_ENTRY).
  * requestId 는 원장의 중복 방지 키: 같은 제출을 다시 보내도 한 번만 기록되고, 성공하면 새로 만든다.
  */
-export function AdjustmentForm({ onDone }: { onDone: (message: string) => void }) {
+export function AdjustmentForm({
+  months,
+  current,
+  defaultMonth,
+  onDone,
+}: {
+  /** 고를 수 있는 열린 달 (최신부터) */
+  months: string[];
+  /** 이번 달 (한국 시간) */
+  current: string;
+  defaultMonth: string;
+  onDone: (message: string) => void;
+}) {
   const [requestId, setRequestId] = useState(() => crypto.randomUUID());
+  const [period, setPeriod] = useState(defaultMonth);
   const [type, setType] = useState<string>(ADJUSTMENT_TYPES[0].value);
   const selected = ADJUSTMENT_TYPES.find((t) => t.value === type) ?? ADJUSTMENT_TYPES[0];
+  // 종류를 바꾸면 그 종류의 기본값으로 돌아간다 (미수수익·미지급비용은 켬)
+  const [autoReverse, setAutoReverse] = useState<boolean>(selected.autoReverse);
   const handleDone = (message: string) => {
     setRequestId(crypto.randomUUID());
     onDone(message);
@@ -253,9 +276,36 @@ export function AdjustmentForm({ onDone }: { onDone: (message: string) => void }
   return (
     <form action={formAction} className="flex flex-col gap-3">
       <input type="hidden" name="requestId" value={requestId} />
+      <Field
+        label="결산할 달"
+        htmlFor="a-period"
+        hint={
+          period === current
+            ? "이번 달이라 지금 시각으로 기록해요."
+            : `${period} 말일 23:59:59(한국 시간)로 기록해 그 달 결산에 들어가요.`
+        }
+      >
+        <select id="a-period" name="period" className="nb-field w-auto font-mono" value={period} onChange={(e) => setPeriod(e.target.value)}>
+          {months.map((m) => (
+            <option key={m} value={m}>
+              {m}
+              {m === current ? " · 이번 달" : ""}
+            </option>
+          ))}
+        </select>
+      </Field>
       <div className="grid grid-cols-2 gap-3">
         <Field label="종류" htmlFor="a-type" hint={`${selected.hint}. 차변 ${selected.debit} / 대변 ${selected.credit}`}>
-          <select id="a-type" name="adjustmentType" className="nb-field" value={type} onChange={(e) => setType(e.target.value)}>
+          <select
+            id="a-type"
+            name="adjustmentType"
+            className="nb-field"
+            value={type}
+            onChange={(e) => {
+              setType(e.target.value);
+              setAutoReverse(ADJUSTMENT_TYPES.find((t) => t.value === e.target.value)?.autoReverse ?? false);
+            }}
+          >
             {ADJUSTMENT_TYPES.map((t) => (
               <option key={t.value} value={t.value}>
                 {t.label}
@@ -270,10 +320,74 @@ export function AdjustmentForm({ onDone }: { onDone: (message: string) => void }
       <Field label="메모 (선택)" htmlFor="a-memo">
         <input id="a-memo" name="memo" type="text" maxLength={200} placeholder="예: 12월 PG 수수료 미지급분" className="nb-field" />
       </Field>
+      <label className="flex items-start gap-2 text-sm font-semibold">
+        <input
+          type="checkbox"
+          name="autoReverse"
+          checked={autoReverse}
+          onChange={(e) => setAutoReverse(e.target.checked)}
+          className="mt-0.5 h-4 w-4 accent-nb-ink"
+        />
+        <span>
+          다음 달 1일 00:00(한국 시간)에 자동 역분개{period ? ` (${nextMonth(period)}-01)` : ""}
+          <span className="block text-xs text-nb-ink/70">
+            다음 달 실제 입금·지급을 평소대로 기록해도 이중으로 잡히지 않게 해요. 주로 미수수익·미지급비용에 써요.
+          </span>
+        </span>
+      </label>
       <ErrorMessage state={state} />
       <Submit pending={pending} color="bg-nb-yellow">
         정리 분개 기록
       </Submit>
+    </form>
+  );
+}
+
+/**
+ * 역분개 (거래 상세 모달용). 차변·대변을 바꾼 같은 금액의 REVERSAL 을 기록한다.
+ * 기준 시각은 한국 시간으로 입력하고, 비우면 지금이다. 마감된 기간이면 엔진이 409 로 거절한다.
+ */
+export function ReverseForm({ transactionId, onDone }: { transactionId: number; onDone: (message: string) => void }) {
+  const { state, formAction, pending } = useFormAction(reverseLedgerTransaction, onDone);
+  return (
+    <form action={formAction} className="flex flex-col gap-3">
+      <input type="hidden" name="transactionId" value={transactionId} />
+      <div className="grid grid-cols-2 gap-3">
+        <Field label="기준 시각 (한국 시간, 선택)" htmlFor="r-at" hint="비우면 지금. 마감된 달은 안 돼요.">
+          <input id="r-at" name="effectiveAt" type="datetime-local" className="nb-field font-mono" />
+        </Field>
+        <Field label="메모 (선택)" htmlFor="r-memo">
+          <input id="r-memo" name="memo" type="text" maxLength={200} placeholder="예: 중복 충전 취소" className="nb-field" />
+        </Field>
+      </div>
+      <ErrorMessage state={state} />
+      <Submit pending={pending} color="bg-nb-orange">
+        역분개
+      </Submit>
+    </form>
+  );
+}
+
+/** 목록 한 줄에서 바로 역분개 (기준 시각은 지금). 누르면 한 번 더 묻는다 */
+export function ReverseButton({ transactionId, onDone }: { transactionId: number; onDone: (message: string) => void }) {
+  const { state, formAction, pending } = useFormAction(reverseLedgerTransaction, onDone);
+  return (
+    <form
+      action={formAction}
+      onSubmit={(e) => {
+        if (!window.confirm(`거래 #${transactionId} 를 지금 시각으로 역분개할까요? 한 거래는 한 번만 역분개돼요.`)) e.preventDefault();
+      }}
+      className="flex flex-col items-end gap-1"
+    >
+      <input type="hidden" name="transactionId" value={transactionId} />
+      <button type="submit" disabled={pending} className="nb-press bg-nb-orange px-2 py-0.5 text-xs font-bold whitespace-nowrap">
+        {pending ? "처리 중…" : "역분개"}
+      </button>
+      {!state.ok && state.message && (
+        <span role="alert" className="max-w-48 text-right text-xs font-bold text-nb-ink">
+          {state.message}
+        </span>
+      )}
     </form>
   );
 }

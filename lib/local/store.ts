@@ -2,10 +2,12 @@
 // 쓰기는 복사본에 적용해서 성공할 때만 바꿔 끼운다: 예치금 부족 같은 실패는 주문·이력·원장을 함께 되돌린다
 // (backend 의 한 트랜잭션과 같은 효과).
 
-import { createDb, type Db } from "./engine";
+import type { DemoDataResult } from "@/lib/types";
+import { ApiError, createDb, hasData, type Db } from "./engine";
 import { seedDb } from "./seed";
 
-const STORAGE_KEY = "ledger-board-sample/v1";
+// 저장 모양이 바뀌면 키를 올린다 (v2: 회계 기간·역분개). 예전 키의 데이터는 읽지 않고 새로 채운다
+const STORAGE_KEY = "ledger-board-sample/v2";
 
 let db: Db | null = null;
 let version = 0;
@@ -19,12 +21,12 @@ function load(): Db {
     const saved = window.localStorage.getItem(STORAGE_KEY);
     if (saved) {
       const parsed = JSON.parse(saved) as Db;
-      if (parsed?.version === 1) return (db = parsed);
+      if (parsed?.version === 2) return (db = parsed);
     }
   } catch {
     // 깨졌거나 읽을 수 없으면 새로 채운다
   }
-  db = seedDb(new Date());
+  db = seedDb(new Date()).db;
   persist();
   return db;
 }
@@ -77,16 +79,21 @@ export function write<T>(fn: (draft: Db, now: string) => T): T {
   return result;
 }
 
-/** 데모 데이터로 처음부터 다시 */
-export function resetDemo() {
-  db = seedDb(new Date());
-  persist();
-  emit();
-}
-
-/** 빈 보드로 시작 (시스템 계정만) */
+/** 전체 초기화: 시스템 계정만 남긴다 */
 export function clearAll() {
   db = createDb(nowIso());
   persist();
   emit();
+}
+
+/** 데모 데이터 만들기 (데모 데이터 패널). backend 처럼 데이터가 하나라도 있으면 409 */
+export function seedIntoEmpty(): DemoDataResult {
+  if (hasData(load())) {
+    throw new ApiError(409, "이미 데이터가 있어 데모 데이터를 만들 수 없습니다. 전체 초기화로 먼저 지우세요.");
+  }
+  const seeded = seedDb(new Date());
+  db = seeded.db;
+  persist();
+  emit();
+  return seeded.result;
 }
