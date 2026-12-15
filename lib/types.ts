@@ -1,6 +1,7 @@
 // 화면 모델 (backend api.ledger.com 응답과 같은 모양, lib/local/engine 이 만든다)
 // (MemberWebResponse, OrderWebResponse, OrderHistoryWebResponse, PageWebResponse,
-//  LedgerTransactionWebResponse, LedgerEntryWebResponse, LedgerAccountWebResponse, AccountEntryWebResponse)
+//  LedgerTransactionWebResponse, LedgerEntryWebResponse, LedgerAccountWebResponse, AccountEntryWebResponse,
+//  AccountingPeriodWebResponse, PeriodTrialBalanceWebResponse, DemoDataWebResponse)
 
 export type Member = {
   id: number;
@@ -83,8 +84,10 @@ export type LedgerTransaction = {
   referenceId: string;
   effectiveAt: string;
   recordedAt: string;
-  /** 결산 정리 분개의 메모 */
+  /** 메모 (결산 정리 분개, 역분개 등) */
   memo: string | null;
+  /** 역분개(REVERSAL)면 원 거래 id, 아니면 null */
+  reversalOf: number | null;
   entries: LedgerEntry[];
 };
 
@@ -119,6 +122,67 @@ export type AccountEntry = {
 };
 
 export type AccountLedger = { account: LedgerAccount; entries: Page<AccountEntry> };
+
+/** 마감한 회계 기간 (한국 시간 기준 한 달, [startAt, endAt)) */
+export type AccountingPeriod = {
+  /** 예: 2026-11 */
+  period: string;
+  startAt: string;
+  endAt: string;
+  closedAt: string;
+};
+
+/** 기간 시산표의 계정 한 줄. 잔액은 정상 잔액 방향 기준 */
+export type PeriodAccountBalance = {
+  accountId: number;
+  accountCode: string;
+  accountName: string;
+  accountType: string;
+  normalBalance: Direction;
+  ownerType: string | null;
+  ownerId: number | null;
+  /** 기초 잔액 (직전 기간 기말 잔액) */
+  openingBalance: number;
+  /** 이 기간 차변·대변 합 (정리 분개·마감 분개 포함) */
+  periodDebit: number;
+  periodCredit: number;
+  /** 그중 결산 정리 분개 몫 */
+  adjustingDebit: number;
+  adjustingCredit: number;
+  /** 그중 마감 분개 몫 (손익 계정 → 이익잉여금) */
+  closingDebit: number;
+  closingCredit: number;
+  /** 정리·마감 분개를 뺀 기말 잔액 (수정 전 시산표) */
+  unadjustedClosingBalance: number;
+  /** 마감 분개 전 기말 잔액 (수정 후 시산표). 손익 계정은 이 기간 손익 */
+  preClosingBalance: number;
+  /** 기말 잔액 (마감 분개 후). 마감한 기간의 손익 계정은 0 */
+  closingBalance: number;
+};
+
+/** 기간 시산표 (PeriodTrialBalanceWebResponse) */
+export type PeriodTrialBalance = {
+  period: string;
+  startAt: string;
+  endAt: string;
+  closed: boolean;
+  /** 마감 전이거나, 마감된 기간 사이의 거래 없는 달이면 null */
+  closedAt: string | null;
+  /** 당기순이익 (마감 분개 전 수익 - 비용) */
+  netIncome: number;
+  accounts: PeriodAccountBalance[];
+};
+
+/** 데모 데이터 생성 결과 (DemoDataWebResponse) */
+export type DemoDataResult = {
+  from: string;
+  to: string;
+  members: number;
+  orders: number;
+  ledgerTransactions: number;
+  /** 실패한 사건 수. 0 이 아니면 브라우저 콘솔을 본다 */
+  failures: number;
+};
 
 export type BoardData = {
   members: Page<Member>;

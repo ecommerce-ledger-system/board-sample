@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import type { BoardData } from "@/lib/types";
+import type { BoardData, LedgerTransaction } from "@/lib/types";
 import { idOf } from "@/lib/ledger-labels";
 import { EntryCard, HistoryCard, MemberCard, OrderCard, TransactionCard } from "./cards";
 import { AccountDetail, EntryDetail, HistoryDetail, MemberDetail, OrderDetail, TransactionDetail } from "./details";
@@ -48,6 +48,15 @@ export function KanbanBoard({ data }: { data: BoardData }) {
   const openOrder = (no: number) => setDetail({ kind: "order", no });
   const openHistory = (id: number) => setDetail({ kind: "history", id });
   const openTransaction = (id: number) => setDetail({ kind: "transaction", id });
+  // 상세 모달이 따로 불러온 원장 거래 (최근 100건 밖). 그 거래·분개도 열 수 있게 모아 둔다
+  const [extraTransactions, setExtraTransactions] = useState<LedgerTransaction[]>([]);
+  const rememberTransactions = useCallback((txs: LedgerTransaction[]) => {
+    setExtraTransactions((prev) => {
+      const known = new Set(prev.map((t) => t.transactionId));
+      const added = txs.filter((t) => !known.has(t.transactionId));
+      return added.length ? [...prev, ...added] : prev;
+    });
+  }, []);
 
   const orders = data.orders?.content ?? [];
   const histories = data.histories?.content ?? [];
@@ -133,7 +142,7 @@ export function KanbanBoard({ data }: { data: BoardData }) {
                 ) : (
                   !c.add && (
                     <span
-                      title="주문·예치금 충전·결산 정리 분개 때 원장이 자동으로 기록합니다"
+                      title="주문(결제완료 직후 PG 정산 입금 포함)·예치금 충전·결산 정리 분개·역분개·기간 마감 때 원장이 자동으로 기록합니다"
                       className="border-2 border-nb-ink bg-nb-paper px-1.5 text-[11px] font-bold whitespace-nowrap"
                     >
                       자동
@@ -141,10 +150,11 @@ export function KanbanBoard({ data }: { data: BoardData }) {
                   )
                 )}
                 <span
-                  className="ml-auto border-2 border-nb-ink bg-nb-paper px-2 font-mono text-sm font-bold"
-                  aria-label={`${total[c.key]}건`}
+                  className="ml-auto border-2 border-nb-ink bg-nb-paper px-2 font-mono text-sm font-bold whitespace-nowrap"
+                  aria-label={total[c.key] > shown ? `전체 ${total[c.key]}건 중 ${shown}건 표시` : `${total[c.key]}건`}
+                  title={total[c.key] > shown ? `최근 ${shown}건만 불러왔어요 (전체 ${total[c.key]}건)` : undefined}
                 >
-                  {down[c.key] ? "–" : total[c.key]}
+                  {down[c.key] ? "–" : total[c.key] > shown ? `${shown}/${total[c.key]}` : total[c.key]}
                 </span>
               </header>
               <div className="flex-1 overflow-y-auto p-4">
@@ -190,6 +200,8 @@ export function KanbanBoard({ data }: { data: BoardData }) {
         onOpenEntry={(id) => setDetail({ kind: "entry", id })}
         onOpenAccount={(id) => setDetail({ kind: "account", id })}
         onToast={setToast}
+        extraTransactions={extraTransactions}
+        onLoadedTransactions={rememberTransactions}
       />
 
       <div aria-live="polite" className="pointer-events-none fixed right-4 bottom-4 z-50">
@@ -210,6 +222,8 @@ function DetailModal({
   onOpenEntry,
   onOpenAccount,
   onToast,
+  extraTransactions,
+  onLoadedTransactions,
 }: {
   detail: Detail | null;
   data: BoardData;
@@ -221,10 +235,17 @@ function DetailModal({
   onOpenEntry: (id: number) => void;
   onOpenAccount: (id: number) => void;
   onToast: (message: string) => void;
+  extraTransactions: LedgerTransaction[];
+  onLoadedTransactions: (txs: LedgerTransaction[]) => void;
 }) {
   const orders = data.orders?.content ?? [];
   const histories = data.histories?.content ?? [];
-  const transactions = data.ledger?.content ?? [];
+  // 보드가 불러온 최근 거래 + 상세 모달이 따로 불러온 거래 (보드 것이 최신이라 먼저)
+  const boardTransactions = data.ledger?.content ?? [];
+  const boardIds = new Set(boardTransactions.map((t) => t.transactionId));
+  const transactions = [...boardTransactions, ...extraTransactions.filter((t) => !boardIds.has(t.transactionId))];
+  const truncated = (page: { content: unknown[]; totalElements: number } | null) =>
+    page && page.totalElements > page.content.length ? page.totalElements : undefined;
   let title = "";
   let color = "";
   let content: React.ReactNode = null;
@@ -238,6 +259,7 @@ function DetailModal({
         <MemberDetail
           member={member}
           orders={data.orders?.content ?? null}
+          ordersTotal={truncated(data.orders)}
           onOpenOrder={onOpenOrder}
           onOpenAccount={onOpenAccount}
         />
@@ -252,10 +274,12 @@ function DetailModal({
         <OrderDetail
           order={order}
           histories={histories}
+          historiesTotal={truncated(data.histories)}
           emailOf={emailOf}
           onStatusChanged={onToast}
           onOpenHistory={onOpenHistory}
           transactions={transactions}
+          onLoadedTransactions={onLoadedTransactions}
           onOpenTransaction={onOpenTransaction}
           onOpenEntry={onOpenEntry}
           onOpenAccount={onOpenAccount}
@@ -274,6 +298,7 @@ function DetailModal({
           emailOf={emailOf}
           onOpenOrder={onOpenOrder}
           transactions={transactions}
+          onLoadedTransactions={onLoadedTransactions}
           onOpenTransaction={onOpenTransaction}
         />
       );
@@ -288,12 +313,15 @@ function DetailModal({
       content = (
         <TransactionDetail
           tx={tx}
+          transactions={transactions}
           order={orders.find((o) => o.no === orderNo)}
           history={histories.find((h) => h.id === historyId)}
           onOpenOrder={onOpenOrder}
           onOpenHistory={onOpenHistory}
+          onOpenTransaction={onOpenTransaction}
           onOpenEntry={onOpenEntry}
           onOpenAccount={onOpenAccount}
+          onReversed={onToast}
         />
       );
     }

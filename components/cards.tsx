@@ -2,7 +2,7 @@ import { amountOf, eventLabel } from "@/lib/ledger-labels";
 import { PAY_METHOD_LABEL } from "@/lib/order-rules";
 import type { LedgerEntry, LedgerTransaction, Member, Order, OrderHistory } from "@/lib/types";
 import { DirectionBadge } from "./DirectionBadge";
-import { shortTime, won } from "./format";
+import { kstShortTime, kstTime, won } from "./format";
 import { StatusBadge } from "./StatusBadge";
 
 function Card({
@@ -45,7 +45,9 @@ export function MemberCard({ member, onOpen }: { member: Member; onOpen: () => v
       <p className="mt-1 truncate font-bold" title={member.email}>
         {member.email}
       </p>
-      <p className="mt-1 font-mono text-xs text-nb-ink/60">가입 {shortTime(member.createdAt)}</p>
+      <p className="mt-1 font-mono text-xs text-nb-ink/60" title={kstTime(member.createdAt)}>
+        가입 {kstShortTime(member.createdAt)}
+      </p>
     </Card>
   );
 }
@@ -99,7 +101,9 @@ export function HistoryCard({
     <Card accent="bg-nb-blue" label={`주문 #${history.orderNo} 이력 #${history.id}`} onOpen={onOpen}>
       <div className="flex items-center justify-between gap-2">
         <Id>주문 #{history.orderNo}</Id>
-        <span className="font-mono text-xs text-nb-ink/60">{shortTime(history.createdAt)}</span>
+        <span className="font-mono text-xs text-nb-ink/60" title={kstTime(history.createdAt)}>
+          {kstShortTime(history.createdAt)}
+        </span>
       </div>
       <div className="mt-2 flex flex-wrap items-center gap-1.5">
         {history.fromStatus ? (
@@ -123,10 +127,13 @@ export function TransactionCard({ tx, onOpen }: { tx: LedgerTransaction; onOpen:
     <Card accent="bg-nb-violet" label={`원장 거래 #${tx.transactionId}`} onOpen={onOpen}>
       <div className="flex items-center justify-between gap-2">
         <Id>#{tx.transactionId}</Id>
-        <span className="font-mono text-xs text-nb-ink/60">{shortTime(tx.effectiveAt)}</span>
+        <span className="font-mono text-xs text-nb-ink/60" title={kstTime(tx.effectiveAt)}>
+          {kstShortTime(tx.effectiveAt)}
+        </span>
       </div>
       <p className="mt-1 truncate font-bold" title={tx.eventType}>
         {eventLabel(tx.eventType)}
+        {tx.reversalOf !== null && <span className="ml-1 font-mono text-xs font-semibold">↩ #{tx.reversalOf}</span>}
       </p>
       <p className="mt-1 truncate font-mono text-xs text-nb-ink/70" title={`${tx.referenceId} · ${tx.eventId}`}>
         {tx.referenceId} · {tx.eventId}

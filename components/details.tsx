@@ -1,23 +1,18 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { loadAccountLedger, loadMemberDeposit } from "@/app/actions";
-import { ACCOUNT_TYPE_LABEL, amountOf, eventLabel, idOf } from "@/lib/ledger-labels";
+import { loadAccountLedger, loadMemberDeposit, loadOrderTransactions } from "@/app/actions";
+import { ACCOUNT_TYPE_LABEL, amountOf, eventLabel, idOf, REVERSIBLE_EVENTS } from "@/lib/ledger-labels";
 import { PAY_METHOD_LABEL } from "@/lib/order-rules";
 import type { AccountEntry, AccountLedger, LedgerAccount, LedgerEntry, LedgerTransaction, Member, Order, OrderHistory } from "@/lib/types";
 import { DirectionBadge } from "./DirectionBadge";
-import { shortTime, won } from "./format";
-import { DepositChargeForm, HistoryForm } from "./forms";
+import { kstShortTime, kstTime, won } from "./format";
+import { DepositChargeForm, HistoryForm, ReverseForm } from "./forms";
 import { StatusBadge } from "./StatusBadge";
 
-// 카드 클릭 시 상세 모달 본문. 보드가 이미 받은 데이터만으로 그린다.
-// 계정 모달만 예외: 잔액과 계정별 원장은 보드에 없으므로 열 때 server action 으로 불러온다.
-
-/** "2026-12-11T01:18:22.123456" 또는 "...Z" → "2026-12-11 01:18:22" (서버 시각 그대로, 모두 UTC) */
-function fullTime(value: string): string {
-  const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})/.exec(value);
-  return m ? `${m[1]} ${m[2]}` : value;
-}
+// 카드 클릭 시 상세 모달 본문. 보드가 이미 받은 데이터(칸마다 최근 100건)로 그린다.
+// 예외: 계정 모달의 잔액·계정별 원장, 주문·이력 모달의 원장 거래는 열 때 server action 으로 불러온다.
+// 불러온 거래는 onLoaded 로 보드에 알려, 최근 100건 밖이어도 눌러서 열 수 있게 한다.
 
 function Rows({ children }: { children: React.ReactNode }) {
   return <dl className="grid grid-cols-[7.5rem_1fr] border-[3px] border-nb-ink text-sm">{children}</dl>;
@@ -46,6 +41,40 @@ function Empty({ children }: { children: React.ReactNode }) {
   return (
     <p className="border-[3px] border-dashed border-nb-ink/50 p-3 text-sm font-semibold text-nb-ink/60">{children}</p>
   );
+}
+
+/**
+ * 한 주문의 원장 거래를 불러온다. 불러오기 전·실패하면 보드가 가진 거래로 대신한다.
+ * refreshKey(주문 updatedAt 등)가 바뀌면 다시 불러온다.
+ */
+function useOrderTransactions(
+  orderNo: number,
+  boardTransactions: LedgerTransaction[],
+  onLoaded: (txs: LedgerTransaction[]) => void,
+  refreshKey: string,
+): { transactions: LedgerTransaction[]; error: string | null } {
+  const [loaded, setLoaded] = useState<{ key: string; txs: LedgerTransaction[] } | { key: string; error: string } | null>(null);
+  const key = `${orderNo}:${refreshKey}`;
+  useEffect(() => {
+    let alive = true;
+    loadOrderTransactions(orderNo).then((r) => {
+      if (!alive) return;
+      if (r.ok) {
+        setLoaded({ key, txs: r.data });
+        onLoaded(r.data);
+      } else {
+        setLoaded({ key, error: r.message });
+      }
+    });
+    return () => {
+      alive = false;
+    };
+  }, [orderNo, key, onLoaded]);
+  if (loaded && "txs" in loaded) return { transactions: loaded.txs, error: null };
+  return {
+    transactions: boardTransactions.filter((t) => idOf(t.referenceId, "order") === orderNo),
+    error: loaded && "error" in loaded ? loaded.error : null,
+  };
 }
 
 function OrderLine({ order, onOpen }: { order: Order; onOpen: () => void }) {
@@ -99,7 +128,7 @@ function Timeline({
               {h.fromStatus ? <StatusBadge status={h.fromStatus} /> : <span className="text-xs font-bold">NEW</span>}
               <span aria-label="에서">→</span>
               <StatusBadge status={h.toStatus} />
-              <span className="ml-auto font-mono text-xs text-nb-ink/60">{fullTime(h.createdAt)}</span>
+              <span className="ml-auto font-mono text-xs text-nb-ink/60">{kstTime(h.createdAt)}</span>
             </div>
             <p className="mt-1 font-semibold">
               by {emailOf(h.changedBy)}
@@ -156,12 +185,15 @@ function MemberDeposit({ memberId, onOpenAccount }: { memberId: number; onOpenAc
 export function MemberDetail({
   member,
   orders,
+  ordersTotal,
   onOpenOrder,
   onOpenAccount,
 }: {
   member: Member;
   /** null 이면 주문 API 를 부를 수 없는 상태라 주문 목록을 숨긴다 */
   orders: Order[] | null;
+  /** 보드가 주문을 다 불러오지 못했으면(최근 100건) 전체 주문 수 */
+  ordersTotal?: number;
   onOpenOrder: (no: number) => void;
   onOpenAccount: (id: number) => void;
 }) {
@@ -180,10 +212,10 @@ export function MemberDetail({
           <MemberDeposit key={depositVersion} memberId={member.id} onOpenAccount={onOpenAccount} />
         </Row>
         <Row label="created_at" mono>
-          {fullTime(member.createdAt)}
+          {kstTime(member.createdAt)}
         </Row>
         <Row label="updated_at" mono>
-          {fullTime(member.updatedAt)}
+          {kstTime(member.updatedAt)}
         </Row>
       </Rows>
       <section aria-labelledby="member-deposit-charge" className="mt-5 border-[3px] border-nb-ink bg-nb-bg p-4">
@@ -209,6 +241,11 @@ export function MemberDetail({
           <OrderList orders={bought} empty="구매한 주문이 없어요." onOpenOrder={onOpenOrder} />
           <SectionTitle>판매한 주문 ({sold.length})</SectionTitle>
           <OrderList orders={sold} empty="판매한 주문이 없어요." onOpenOrder={onOpenOrder} />
+          {ordersTotal !== undefined && (
+            <p className="mt-2 text-xs font-semibold text-nb-ink/60">
+              주문은 보드가 불러온 최근 {orders.length}건 안에서만 보여요 (전체 {ordersTotal}건).
+            </p>
+          )}
         </>
       )}
     </div>
@@ -218,29 +255,32 @@ export function MemberDetail({
 export function OrderDetail({
   order,
   histories,
+  historiesTotal,
   emailOf,
   onStatusChanged,
   onOpenHistory,
   transactions,
+  onLoadedTransactions,
   onOpenTransaction,
   onOpenEntry,
   onOpenAccount,
 }: {
   order: Order;
   histories: OrderHistory[];
+  /** 보드가 이력을 다 불러오지 못했으면(최근 100건) 전체 이력 수 */
+  historiesTotal?: number;
   emailOf: (id: number) => string;
   onStatusChanged: (message: string) => void;
   onOpenHistory: (id: number) => void;
   transactions: LedgerTransaction[];
+  onLoadedTransactions: (txs: LedgerTransaction[]) => void;
   onOpenTransaction: (id: number) => void;
   onOpenEntry: (id: number) => void;
   onOpenAccount: (id: number) => void;
 }) {
-  // reference_id 가 order:{이 주문 번호} 인 원장 거래들의 분개 전부
-  const entries = transactions
-    .filter((t) => idOf(t.referenceId, "order") === order.no)
-    .flatMap((t) => t.entries)
-    .sort((a, b) => a.entryId - b.entryId);
+  // reference_id 가 order:{이 주문 번호} 인 원장 거래들의 분개 전부 (주문 기준으로 따로 불러온다)
+  const ledger = useOrderTransactions(order.no, transactions, onLoadedTransactions, order.updatedAt);
+  const entries = ledger.transactions.flatMap((t) => t.entries).sort((a, b) => a.entryId - b.entryId);
   const timeline = histories.filter((h) => h.orderNo === order.no).sort((a, b) => a.id - b.id);
   // 토스트는 모달 배경 아래에 깔리므로 모달 안에도 결과를 보여준다
   const [notice, setNotice] = useState<string | null>(null);
@@ -278,10 +318,10 @@ export function OrderDetail({
           {won(order.amount)}
         </Row>
         <Row label="created_at" mono>
-          {fullTime(order.createdAt)}
+          {kstTime(order.createdAt)}
         </Row>
         <Row label="updated_at" mono>
-          {fullTime(order.updatedAt)}
+          {kstTime(order.updatedAt)}
         </Row>
       </Rows>
       <section aria-labelledby="order-status-change" className="mt-5 border-[3px] border-nb-ink bg-nb-bg p-4">
@@ -310,7 +350,14 @@ export function OrderDetail({
       ) : (
         <Empty>보드에 불러온 이력이 없어요.</Empty>
       )}
+      {historiesTotal !== undefined && (
+        <p className="mt-2 text-xs font-semibold text-nb-ink/60">
+          이력은 보드가 불러온 최근 {histories.length}건 안에서만 보여요 (전체 {historiesTotal}건). 오래된 주문은 앞쪽 이력이 빠질 수
+          있어요.
+        </p>
+      )}
       <SectionTitle>분개 ({entries.length})</SectionTitle>
+      {ledger.error && <p className="mb-2 text-xs font-semibold text-nb-ink/60">주문의 원장 거래를 불러오지 못해 보드에 있는 것만 보여요. {ledger.error}</p>}
       {entries.length ? (
         <EntriesTable
           entries={entries}
@@ -438,23 +485,51 @@ function TransactionLine({ tx, onOpen }: { tx: LedgerTransaction; onOpen: () => 
   );
 }
 
+/** 주문이 아닌 거래의 근거 설명 */
+function basisOf(tx: LedgerTransaction): string {
+  if (tx.eventType === "REVERSAL") return `역분개: 원 거래 #${tx.reversalOf} 와 같은 대상 (${tx.referenceId})`;
+  if (tx.eventType === "CLOSING_ENTRY") return `기간 마감: 손익을 이익잉여금으로 이월 (${tx.referenceId})`;
+  if (tx.eventType === "ADJUSTING_ENTRY") return `결산 정리 분개 (${tx.referenceId})`;
+  if (tx.eventType === "DEPOSIT_CHARGED") return `예치금 충전 (${tx.referenceId})`;
+  return `${tx.referenceId} (주문이 아닌 거래)`;
+}
+
 export function TransactionDetail({
   tx,
+  transactions,
   order,
   history,
   onOpenOrder,
   onOpenHistory,
+  onOpenTransaction,
   onOpenEntry,
   onOpenAccount,
+  onReversed,
 }: {
   tx: LedgerTransaction;
+  /** 보드가 불러온 거래 (역분개 관계를 찾는다) */
+  transactions: LedgerTransaction[];
   order: Order | undefined;
   history: OrderHistory | undefined;
   onOpenOrder: (no: number) => void;
   onOpenHistory: (id: number) => void;
+  onOpenTransaction: (id: number) => void;
   onOpenEntry: (id: number) => void;
   onOpenAccount: (id: number) => void;
+  onReversed: (message: string) => void;
 }) {
+  // 이 거래를 되돌린 역분개 (보드가 불러온 최근 거래 안에서)
+  const reversedBy = transactions.find((t) => t.reversalOf === tx.transactionId);
+  const original = tx.reversalOf !== null ? transactions.find((t) => t.transactionId === tx.reversalOf) : undefined;
+  const reversible = REVERSIBLE_EVENTS.has(tx.eventType) && !reversedBy;
+  const txLink = (id: number, known: boolean) =>
+    known ? (
+      <button type="button" onClick={() => onOpenTransaction(id)} className="font-mono font-bold underline">
+        #{id}
+      </button>
+    ) : (
+      <span className="font-mono">#{id} (보드에 불러온 거래가 아님)</span>
+    );
   return (
     <div>
       <Rows>
@@ -471,11 +546,19 @@ export function TransactionDetail({
           {tx.referenceId}
         </Row>
         <Row label="effective_at" mono>
-          {fullTime(tx.effectiveAt)}
+          {kstTime(tx.effectiveAt)}
         </Row>
         <Row label="recorded_at" mono>
-          {fullTime(tx.recordedAt)}
+          {kstTime(tx.recordedAt)}
         </Row>
+        {tx.memo && <Row label="memo">{tx.memo}</Row>}
+        {tx.reversalOf !== null && <Row label="reversal_of">{txLink(tx.reversalOf, original !== undefined)}</Row>}
+        {reversedBy && (
+          <Row label="역분개됨">
+            {txLink(reversedBy.transactionId, true)}{" "}
+            <span className="font-mono text-xs text-nb-ink/60">({kstTime(reversedBy.effectiveAt)})</span>
+          </Row>
+        )}
       </Rows>
 
       <SectionTitle>분개 ({tx.entries.length})</SectionTitle>
@@ -490,7 +573,7 @@ export function TransactionDetail({
             <Empty>
               {idOf(tx.referenceId, "order") !== null
                 ? `${tx.referenceId} 는 보드에 불러온 주문이 아니에요.`
-                : `${tx.referenceId} (주문이 아닌 거래: 예치금 충전·결산 정리 분개)`}
+                : basisOf(tx)}
             </Empty>
           </li>
         )}
@@ -505,11 +588,28 @@ export function TransactionDetail({
               {history.fromStatus && <StatusBadge status={history.fromStatus} />}
               <span aria-label="에서">→</span>
               <StatusBadge status={history.toStatus} />
-              <span className="ml-auto font-mono text-xs text-nb-ink/60">{fullTime(history.createdAt)}</span>
+              <span className="ml-auto font-mono text-xs text-nb-ink/60">{kstTime(history.createdAt)}</span>
             </button>
           </li>
         )}
       </ul>
+
+      {reversible && (
+        <>
+          <SectionTitle>역분개</SectionTitle>
+          <p className="mb-3 text-sm font-semibold text-nb-ink/70">
+            원장 기록은 지우거나 고칠 수 없어요. 차변·대변을 바꾼 같은 금액의 거래를 기록해 되돌려요. 한 거래는 한 번만 역분개돼요.
+          </p>
+          <ReverseForm transactionId={tx.transactionId} onDone={onReversed} />
+        </>
+      )}
+      {REVERSIBLE_EVENTS.has(tx.eventType) || tx.eventType === "REVERSAL" ? null : (
+        <p className="mt-5 text-xs font-semibold text-nb-ink/60">
+          {tx.eventType === "CLOSING_ENTRY"
+            ? "마감 분개는 역분개할 수 없어요. 시산표 · 마감에서 마감을 취소하세요."
+            : "주문 거래는 역분개할 수 없어요. 주문 상태를 바꾸면 원장이 자동으로 기록해요."}
+        </p>
+      )}
     </div>
   );
 }
@@ -551,7 +651,7 @@ export function EntryDetail({
           {won(entry.amount)}
         </Row>
         <Row label="created_at" mono>
-          {fullTime(entry.createdAt)}
+          {kstTime(entry.createdAt)}
         </Row>
       </Rows>
       <SectionTitle>원장 거래</SectionTitle>
@@ -572,6 +672,7 @@ export function HistoryDetail({
   emailOf,
   onOpenOrder,
   transactions,
+  onLoadedTransactions,
   onOpenTransaction,
 }: {
   history: OrderHistory;
@@ -579,10 +680,12 @@ export function HistoryDetail({
   emailOf: (id: number) => string;
   onOpenOrder: (no: number) => void;
   transactions: LedgerTransaction[];
+  onLoadedTransactions: (txs: LedgerTransaction[]) => void;
   onOpenTransaction: (id: number) => void;
 }) {
-  // event_id 가 order_history:{이 이력 id} 인 거래 (결제완료·취소·구매확정)
-  const ledger = transactions.filter((t) => idOf(t.eventId, "order_history") === history.id);
+  // event_id 가 order_history:{이 이력 id} 인 거래 (결제완료·취소·구매확정). 주문 기준으로 따로 불러온다
+  const orderLedger = useOrderTransactions(history.orderNo, transactions, onLoadedTransactions, "");
+  const ledger = orderLedger.transactions.filter((t) => idOf(t.eventId, "order_history") === history.id);
   return (
     <div>
       <Rows>
@@ -610,7 +713,7 @@ export function HistoryDetail({
         </Row>
         <Row label="reason">{history.reason ?? <span className="text-nb-ink/60">없음</span>}</Row>
         <Row label="created_at" mono>
-          {fullTime(history.createdAt)}
+          {kstTime(history.createdAt)}
         </Row>
       </Rows>
       <SectionTitle>주문</SectionTitle>
@@ -703,7 +806,7 @@ export function AccountDetail({
           <span className="text-base font-bold">{won(account.balance)}</span>
         </Row>
         <Row label="마지막 전기" mono>
-          {fullTime(account.updatedAt)}
+          {kstTime(account.updatedAt)}
         </Row>
       </Rows>
 
@@ -741,7 +844,7 @@ export function AccountDetail({
               const orderNo = idOf(e.referenceId, "order");
               return (
                 <tr key={e.entryId} className="border-b-2 border-nb-ink">
-                  <td className="py-1.5 font-mono text-xs whitespace-nowrap">{shortTime(e.effectiveAt)}</td>
+                  <td className="py-1.5 font-mono text-xs whitespace-nowrap">{kstShortTime(e.effectiveAt)}</td>
                   <td className="py-1.5">
                     {isKnownTransaction(e.transactionId) ? (
                       <button

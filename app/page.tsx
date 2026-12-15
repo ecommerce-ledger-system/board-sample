@@ -1,5 +1,5 @@
 import { ClosingToolbar } from "@/components/ClosingToolbar";
-import { DemoControls, LocalBoard } from "@/components/LocalBoard";
+import { LocalBoard } from "@/components/LocalBoard";
 
 export default function Page() {
   return (
@@ -12,14 +12,7 @@ export default function Page() {
           <h1 className="mt-3 font-display text-4xl leading-none tracking-tight md:text-6xl">LEDGER BOARD</h1>
           <p className="mt-2 font-semibold">
             회원 · 주문 · 주문 이력 · 복식부기 원장을 한눈에. 칸 이름 옆 + 로 데이터를 추가하고, 카드를 눌러 보세요.
-          </p>
-          <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2">
-            <p className="text-xs font-semibold text-nb-ink/70">
-              서버 없이 이 브라우저에만 저장돼요. 마음껏 바꿔 보고, 언제든 처음으로 되돌릴 수 있어요.
-            </p>
-            <DemoControls />
-          </div>
-        </div>
+          </p>        </div>
         <ClosingToolbar />
       </header>
 

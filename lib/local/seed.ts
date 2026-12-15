@@ -1,10 +1,11 @@
 // 데모 데이터. 지난 6주 동안 작은 마켓에서 일어난 일을 시간 순으로 엔진에 그대로 실행해서 만든다
-// (가입 → 예치금 충전 → 주문 → 상태 변경 → 결산 정리 분개). 그래서 원장·잔액·시산표가 처음부터 맞는다.
+// (가입 → 예치금 충전 → 주문 → 상태 변경 → 지난달 말 결산 정리 분개). 그래서 원장·잔액·시산표가 처음부터 맞는다.
+// PG 정산 입금·회수는 엔진이 결제완료·결제 후 취소 때 함께 기록한다. 기간 마감은 하지 않는다 (시산표 · 마감에서 직접 해 본다).
 // 무작위는 고정 시드라 매번 같은 이야기가 나오고, 시각만 "지금" 기준으로 당겨진다.
 
 import * as engine from "./engine";
 import type { Db } from "./engine";
-import type { PayMethod } from "@/lib/types";
+import type { DemoDataResult, PayMethod } from "@/lib/types";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -73,10 +74,11 @@ function random(seed: number) {
 type Who = "buyer" | "seller";
 type Event =
   | { t: number; kind: "join"; email: string }
-  | { t: number; kind: "charge"; email: string; amount: number }
+  | { t: number; kind: "charge"; email: string; amount: number; memo?: string; key?: string }
+  | { t: number; kind: "reverse"; key: string; memo: string }
   | { t: number; kind: "order"; key: number; buyer: string; seller: string; payMethod: PayMethod; total: number; deposit: "none" | "all" | number }
   | { t: number; kind: "status"; key: number; to: string; by: Who; reason?: string }
-  | { t: number; kind: "adjust"; type: string; amount: number | "allowance"; memo: string };
+  | { t: number; kind: "adjust"; type: string; amount: number; memo: string; autoReverse: boolean };
 
 const roundTo = (n: number, unit: number) => Math.max(unit, Math.round(n / unit) * unit);
 
@@ -111,6 +113,12 @@ function plan(start: number, end: number): Event[] {
       events.push({ t: r.between(joined + 3 * DAY, end - 6 * HOUR), kind: "charge", email, amount: r.int(2, 15) * 10_000 });
     }
   }
+
+  // 같은 충전을 두 번 기록했다가 역분개로 되돌린 경우 (첫 주문이 들어오기 전)
+  const first = BUYERS[0];
+  const dupAt = Math.max(joinedAt.get(first)! + 3 * HOUR, start + 9 * DAY);
+  events.push({ t: dupAt, kind: "charge", email: first, amount: 100_000, memo: "예치금 충전 (중복 기록)", key: "dup" });
+  events.push({ t: dupAt + 40 * MINUTE, kind: "reverse", key: "dup", memo: "중복 충전 취소" });
 
   // 주문과 그 뒤의 상태 변경
   for (let key = 1; key <= ORDER_COUNT; key++) {
@@ -157,23 +165,25 @@ function plan(start: number, end: number): Event[] {
     }
   }
 
-  // 결산 정리 분개 (어제)
-  const closing = end - 1 * DAY;
-  events.push({ t: closing, kind: "adjust", type: "ACCRUED_EXPENSE", amount: 186_000, memo: "이번 달 PG 수수료 미지급분 (청구는 다음 달)" });
-  events.push({ t: closing + 20 * MINUTE, kind: "adjust", type: "PREPAID_EXPENSE", amount: 45_000, memo: "다음 달 몫으로 미리 낸 호스팅 비용" });
-  events.push({ t: closing + 40 * MINUTE, kind: "adjust", type: "BAD_DEBT_ALLOWANCE", amount: "allowance", memo: "미수금 잔액의 1%" });
+  // 지난달 결산 정리 분개 (지난달 마지막 한 시간, 한국 시간). 미수수익·미지급비용은 이번 달 1일 자동 역분개
+  const lastMonthEnd = Date.parse(engine.startOf(engine.monthOf(new Date(end).toISOString())));
+  events.push({ t: lastMonthEnd - 60 * MINUTE, kind: "adjust", type: "ACCRUED_EXPENSE", amount: 60_000, memo: "지난달 물류 대행 수수료 미지급분 (청구는 이번 달)", autoReverse: true });
+  events.push({ t: lastMonthEnd - 40 * MINUTE, kind: "adjust", type: "ACCRUED_REVENUE", amount: 64_000, memo: "지난달 제휴 광고 수수료 (입금은 이번 달)", autoReverse: true });
+  events.push({ t: lastMonthEnd - 20 * MINUTE, kind: "adjust", type: "PREPAID_EXPENSE", amount: 45_000, memo: "다음 달 몫으로 미리 낸 호스팅 비용", autoReverse: false });
   return events.sort((a, b) => a.t - b.t);
 }
 
-/** 지금(now) 기준으로 지난 6주의 데모 데이터를 만든다 */
-export function seedDb(now: Date): Db {
+/** 지금(now) 기준으로 지난 6주의 데모 데이터를 만든다. result 는 데모 데이터 패널에 보여줄 요약 */
+export function seedDb(now: Date): { db: Db; result: DemoDataResult } {
   const end = now.getTime() - 5 * MINUTE;
   const start = end - HISTORY_DAYS * DAY;
   const db = engine.createDb(new Date(start - DAY).toISOString());
   const memberId = new Map<string, number>();
   const orderNo = new Map<number, number>();
+  const chargeTx = new Map<string, number>();
   let charges = 0;
   let adjustments = 0;
+  let failures = 0;
 
   for (const e of plan(start, end)) {
     const iso = new Date(e.t).toISOString();
@@ -185,8 +195,8 @@ export function seedDb(now: Date): Db {
         case "join":
           memberId.set(e.email, engine.joinMember(draft, e.email, iso).id);
           break;
-        case "charge":
-          engine.postManual(
+        case "charge": {
+          const tx = engine.postManual(
             draft,
             {
               eventType: "DEPOSIT_CHARGED",
@@ -195,9 +205,15 @@ export function seedDb(now: Date): Db {
               effectiveAt: iso,
               amount: e.amount,
               memberId: memberId.get(e.email),
+              memo: e.memo ?? null,
             },
             iso,
           );
+          if (e.key) chargeTx.set(e.key, tx.transactionId);
+          break;
+        }
+        case "reverse":
+          engine.reverseManual(draft, chargeTx.get(e.key)!, { effectiveAt: iso, memo: e.memo }, iso);
           break;
         case "order": {
           const buyerId = memberId.get(e.buyer)!;
@@ -221,14 +237,6 @@ export function seedDb(now: Date): Db {
           break;
         }
         case "adjust": {
-          let amount = e.amount;
-          if (amount === "allowance") {
-            const receivables = engine
-              .trialBalance(draft, true)
-              .filter((a) => ["1111", "1120", "1130"].includes(a.accountCode))
-              .reduce((s, a) => s + a.balance, 0);
-            amount = roundTo(receivables * 0.01, 100);
-          }
           engine.postManual(
             draft,
             {
@@ -236,9 +244,10 @@ export function seedDb(now: Date): Db {
               eventId: `adjustment:seed-${++adjustments}`,
               referenceId: `adjustment:${e.type}`,
               effectiveAt: iso,
-              amount,
+              amount: e.amount,
               adjustmentType: e.type,
               memo: e.memo,
+              autoReverse: e.autoReverse,
             },
             iso,
           );
@@ -246,8 +255,19 @@ export function seedDb(now: Date): Db {
         }
       }
     } catch (err) {
+      failures++;
       console.warn("seed event skipped", e, err);
     }
   }
-  return db;
+  return {
+    db,
+    result: {
+      from: new Date(start).toISOString(),
+      to: new Date(end).toISOString(),
+      members: db.members.length,
+      orders: db.orders.length,
+      ledgerTransactions: db.transactions.length,
+      failures,
+    },
+  };
 }
